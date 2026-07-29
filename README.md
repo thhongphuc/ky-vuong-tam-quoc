@@ -74,3 +74,5 @@ Hiện có 50 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa và
 ## Tài liệu kỹ thuật
 
 Xem [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) để đọc cấu trúc thư mục, luật engine, AI, kiến trúc realtime, mô hình dữ liệu, chống gian lận và quy trình deploy Vercel.
+
+cường 
