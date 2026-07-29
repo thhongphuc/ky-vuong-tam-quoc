@@ -1,25 +1,23 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import type { GameState, Move } from "@/lib/xiangqi";
+import type {
+  RoomConnectionStatus,
+  RoomEnvelope,
+  RoomPayload,
+  RoomPlayers,
+  RoomSeat,
+} from "@/lib/rooms/types";
 
-export type LocalRoomSeat = "red" | "black" | "spectator";
-export type LocalRoomStatus = "waiting" | "connected" | "unsupported";
+export type LocalRoomSeat = RoomSeat;
+export type LocalRoomStatus = RoomConnectionStatus;
+export type LocalRoomPayload = RoomPayload;
 
-export type LocalRoomPayload =
-  | { type: "hello" }
-  | { type: "move"; move: Move; expectedPly: number }
-  | { type: "chat"; text: string }
-  | { type: "sync-request" }
-  | { type: "sync"; state: GameState }
-  | { type: "reset"; state: GameState };
-
-interface RoomEnvelope {
+interface LocalRoomEnvelope extends RoomEnvelope {
   readonly id: string;
   readonly sender: string;
   readonly playerId: string;
   readonly startedAt: number;
-  readonly payload: LocalRoomPayload;
   readonly sentAt: number;
 }
 
@@ -34,8 +32,8 @@ function createPlayerId(): string {
 }
 
 export function connectionPrecedes(
-  left: Pick<RoomEnvelope, "sender" | "startedAt">,
-  right: Pick<RoomEnvelope, "sender" | "startedAt">,
+  left: Pick<LocalRoomEnvelope, "sender" | "startedAt">,
+  right: Pick<LocalRoomEnvelope, "sender" | "startedAt">,
 ): boolean {
   return left.startedAt < right.startedAt ||
     (left.startedAt === right.startedAt && left.sender < right.sender);
@@ -64,7 +62,7 @@ export function claimLocalRoomSeat(
   return "spectator";
 }
 
-export function useLocalRoom(roomId: string | undefined) {
+export function useLocalRoom(roomId: string | undefined, playerName = "") {
   const channelRef = useRef<BroadcastChannel | null>(null);
   const playerIdRef = useRef("");
   const connectionIdRef = useRef("");
@@ -72,9 +70,12 @@ export function useLocalRoom(roomId: string | undefined) {
   const [seat, setSeat] = useState<LocalRoomSeat>("spectator");
   const [status, setStatus] = useState<LocalRoomStatus>("waiting");
   const [lastMessage, setLastMessage] = useState<RoomEnvelope | null>(null);
+  const [players, setPlayers] = useState<RoomPlayers>({ red: "Chủ phòng", black: null });
 
   useEffect(() => {
-    if (!roomId || typeof window === "undefined") return;
+    if (!roomId || !playerName.trim() || typeof window === "undefined") {
+      return;
+    }
     const supportsBroadcastChannel = typeof globalThis.BroadcastChannel !== "undefined";
     if (!supportsBroadcastChannel) {
       const unsupportedTimer = window.setTimeout(() => setStatus("unsupported"), 0);
@@ -84,11 +85,14 @@ export function useLocalRoom(roomId: string | undefined) {
     let disposed = false;
     let rotatingIdentity = false;
     let queueTimer: number | null = null;
-    const messageQueue: RoomEnvelope[] = [];
+    const messageQueue: LocalRoomEnvelope[] = [];
     const sessionKey = `ky-vuong-player:${roomId}`;
     const hostKey = `ky-vuong-host:${roomId}`;
     const guestKey = `ky-vuong-guest:${roomId}`;
+    const hostNameKey = `ky-vuong-host-name:${roomId}`;
+    const guestNameKey = `ky-vuong-guest-name:${roomId}`;
     const rosterLock = `ky-vuong-roster:${roomId}`;
+    const displayName = playerName.trim();
     let playerId = window.sessionStorage.getItem(sessionKey) ?? createPlayerId();
     window.sessionStorage.setItem(sessionKey, playerId);
     playerIdRef.current = playerId;
@@ -109,11 +113,25 @@ export function useLocalRoom(roomId: string | undefined) {
         startedAt,
         payload,
         sentAt: Date.now(),
-      } satisfies RoomEnvelope);
+      } satisfies LocalRoomEnvelope);
     };
 
-    const claimSeat = (): LocalRoomSeat =>
-      claimLocalRoomSeat(window.localStorage, roomId, playerId);
+    const updateRosterNames = () => {
+      const red = window.localStorage.getItem(hostNameKey) ?? "Chủ phòng";
+      const black = window.localStorage.getItem(guestNameKey);
+      if (!disposed) setPlayers({ red, black });
+    };
+
+    const claimSeat = (): LocalRoomSeat => {
+      const nextSeat = claimLocalRoomSeat(window.localStorage, roomId, playerId);
+      if (nextSeat === "red" && !window.localStorage.getItem(hostNameKey)) {
+        window.localStorage.setItem(hostNameKey, displayName);
+      } else if (nextSeat === "black" && !window.localStorage.getItem(guestNameKey)) {
+        window.localStorage.setItem(guestNameKey, displayName);
+      }
+      updateRosterNames();
+      return nextSeat;
+    };
 
     const assignSeat = async (announce = false): Promise<LocalRoomSeat> => {
       let nextSeat: LocalRoomSeat;
@@ -124,6 +142,7 @@ export function useLocalRoom(roomId: string | undefined) {
       }
       if (!disposed) {
         setSeat(nextSeat);
+        updateRosterNames();
         if (announce) post({ type: "hello" });
       }
       return nextSeat;
@@ -139,7 +158,7 @@ export function useLocalRoom(roomId: string | undefined) {
       }
     };
 
-    const enqueue = (message: RoomEnvelope) => {
+    const enqueue = (message: LocalRoomEnvelope) => {
       messageQueue.push(message);
       if (queueTimer === null) queueTimer = window.setTimeout(drainQueue, 0);
     };
@@ -154,7 +173,7 @@ export function useLocalRoom(roomId: string | undefined) {
       rotatingIdentity = false;
     };
 
-    channel.onmessage = (event: MessageEvent<RoomEnvelope>) => {
+    channel.onmessage = (event: MessageEvent<LocalRoomEnvelope>) => {
       const message = event.data;
       if (!message?.id || !message.payload || message.sender === connectionId) return;
 
@@ -176,7 +195,9 @@ export function useLocalRoom(roomId: string | undefined) {
     };
 
     const handleStorage = (event: StorageEvent) => {
-      if (event.key === hostKey || event.key === guestKey) void assignSeat(true);
+      if (event.key === hostKey || event.key === guestKey || event.key === hostNameKey || event.key === guestNameKey) {
+        void assignSeat(true);
+      }
     };
     window.addEventListener("storage", handleStorage);
 
@@ -189,7 +210,7 @@ export function useLocalRoom(roomId: string | undefined) {
       channel.close();
       if (channelRef.current === channel) channelRef.current = null;
     };
-  }, [roomId]);
+  }, [playerName, roomId]);
 
   const send = useCallback((payload: LocalRoomPayload) => {
     const channel = channelRef.current;
@@ -201,8 +222,8 @@ export function useLocalRoom(roomId: string | undefined) {
       startedAt: startedAtRef.current,
       payload,
       sentAt: Date.now(),
-    } satisfies RoomEnvelope);
+    } satisfies LocalRoomEnvelope);
   }, []);
 
-  return { seat, status, lastMessage, send };
+  return { seat, status, lastMessage, send, players };
 }

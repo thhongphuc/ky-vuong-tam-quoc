@@ -8,11 +8,13 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint .",
+    "smoke:room": "node scripts/smoke-online-room.mjs",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:watch": "vitest"
   },
   "dependencies": {
+    "@supabase/supabase-js": "^2.110.9",
     "next": "^16.1.0",
     "react": "^19.2.0",
     "react-dom": "^19.2.0"

@@ -1,6 +1,6 @@
 # Kỳ Vương Tam Quốc: Bị Máy Hành
 
-Web game Cờ Tướng chạy trực tiếp trong trình duyệt, gồm chế độ vượt ải với 5 cấp AI và phòng đấu local qua link. Dự án dùng Next.js App Router, React, TypeScript, Tailwind CSS 4, Canvas 2D và Web Audio API.
+Web game Cờ Tướng chạy trực tiếp trong trình duyệt, gồm chế độ vượt ải với 5 cấp AI và phòng đấu online qua link bằng Supabase Realtime. Dự án dùng Next.js App Router, React, TypeScript, Tailwind CSS 4, Canvas 2D và Web Audio API.
 
 ## Chạy local
 
@@ -22,16 +22,39 @@ pnpm install
 pnpm local
 ```
 
-Không cần biến môi trường để chơi với AI hoặc thử phòng local.
+Không cần biến môi trường để chơi với AI hoặc thử fallback phòng local. Khi có đủ biến Supabase, nút `Đấu bạn` tự động dùng phòng online.
 
-## Thử phòng hai người trên cùng máy
+## Cấu hình phòng online Supabase
 
-1. Bấm `Đấu bạn`.
-2. Sao chép link phòng.
-3. Mở link trong tab thứ hai của cùng trình duyệt.
-4. Tab đầu cầm Đỏ, tab sau cầm Đen. Nước đi và sticker đồng bộ qua `BroadcastChannel`.
+1. Tạo Supabase project và bật **Authentication → Providers → Anonymous Sign-Ins**.
+2. Mở **SQL Editor**, chạy hai migration theo thứ tự:
+   - [schema phòng online](supabase/migrations/202607290001_online_rooms.sql)
+   - [tên chủ phòng và khách](supabase/migrations/202607290002_room_player_names.sql)
+3. Sao chép `.env.example` thành `.env.local`, rồi điền:
 
-Chế độ này là adapter local để kiểm tra gameplay trước. Muốn hai thiết bị khác nhau chơi qua Internet, dùng kiến trúc Supabase Realtime mô tả trong [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+```env
+NEXT_PUBLIC_SUPABASE_URL=https://<project-ref>.supabase.co
+NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=sb_publishable_...
+NEXT_PUBLIC_APP_URL=http://localhost:3000
+SUPABASE_SECRET_KEY=sb_secret_...
+ROOM_INVITE_PEPPER=<ít nhất 32 byte ngẫu nhiên>
+```
+
+4. Chạy `pnpm dev`, bấm `Đấu bạn`, sao chép link và mở trên trình duyệt/thiết bị khác.
+
+Không gửi `SUPABASE_SECRET_KEY` hoặc `ROOM_INVITE_PEPPER` cho client và không commit `.env.local`. Publishable key được phép xuất hiện trong browser, nhưng migration vẫn bắt buộc vì nó bật RLS: client chỉ đọc được game mà `auth.uid()` là thành viên; mọi ghi dữ liệu đều qua API server.
+
+Nếu không có env Supabase, app vẫn dùng `BroadcastChannel` để thử hai tab cùng origin.
+
+## Deploy Vercel
+
+1. Push source lên GitHub; chỉ `.env.example` được commit.
+2. Import repository vào Vercel.
+3. Trong **Project → Settings → Environment Variables**, thêm đủ năm biến trên cho Production và Preview.
+4. Đặt `NEXT_PUBLIC_APP_URL` thành domain Vercel/custom domain.
+5. Deploy lại sau mỗi lần thay env.
+
+Secret key từng bị lộ phải được rotate trong **Supabase → Settings → API Keys** trước khi mở site công khai.
 
 ## Các lệnh kiểm tra
 
@@ -43,7 +66,7 @@ npm run build
 npm start
 ```
 
-Hiện có 50 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa và protocol phòng local.
+Hiện có 68 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa, chọn voice Việt và protocol phòng local/online.
 
 ## Đã triển khai
 
@@ -60,19 +83,23 @@ Hiện có 50 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa và
 - Âm thanh tổng hợp bằng Web Audio API, voice cà khịa bằng Speech Synthesis.
 - Máy tự thả icon và câu cà khịa theo loại quân vừa ăn, đồng thời lưu vào chat.
 - Hiệu ứng chọn quân, gợi ý nước đi, ăn quân, rung bàn và banner chiếu Tướng.
-- Lịch sử nước đi, chat sticker và phòng local qua link.
-- Phòng local tự chia tab đầu là Đỏ, tab thứ hai là Đen và tab tiếp theo là khán giả.
+- Lịch sử nước đi, chat sticker và phòng online qua link.
+- Supabase Anonymous Auth, RLS, server-authoritative move validation và Realtime reconnect.
+- Link mời 192-bit chỉ lưu HMAC trong database; ghế Đỏ/Đen được khóa bằng unique index.
+- Chủ phòng và khách đều nhập tên; tên được lưu theo từng membership trong phòng.
+- Supabase Auth dùng session riêng cho từng tab, nên mở link mời ở tab mới sẽ nhận đúng ghế Đen.
+- Fallback local tự chia tab đầu là Đỏ, tab thứ hai là Đen và tab tiếp theo là khán giả.
 - Responsive cho desktop, tablet và mobile, có `prefers-reduced-motion`.
 
 ## Giới hạn hiện tại
 
 - Chưa xử luật chiếu dai, bắt quân dai và lặp thế theo quy chế giải đấu. Các luật này cần chính sách trọng tài riêng và lịch sử position hash.
 - BXH hiện lưu local, chưa phải BXH toàn cầu.
-- Link phòng chỉ đồng bộ giữa các tab trên cùng máy khi chưa cấu hình backend realtime.
-- Voice phụ thuộc giọng `vi-VN` có sẵn trên hệ điều hành. Nếu không có, trình duyệt dùng giọng mặc định.
+- Phòng online hết hạn sau 24 giờ; project public nên bật CAPTCHA để hạn chế lạm dụng Anonymous Auth.
+- Voice ưu tiên đúng giọng `vi-VN` và chờ trình duyệt nạp danh sách voice. Nếu máy chưa cài voice tiếng Việt, app sẽ bỏ qua phần đọc thay vì dùng giọng Anh/Trung sai ngôn ngữ; hãy cài thêm Vietnamese text-to-speech trong hệ điều hành hoặc dùng trình duyệt có voice `vi-VN`.
 
 ## Tài liệu kỹ thuật
 
 Xem [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) để đọc cấu trúc thư mục, luật engine, AI, kiến trúc realtime, mô hình dữ liệu, chống gian lận và quy trình deploy Vercel.
 
-cường 
+cường

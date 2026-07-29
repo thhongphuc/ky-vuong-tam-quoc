@@ -53,18 +53,78 @@ const CAPTURE_LINES: Readonly<Partial<Record<PieceType, readonly string[]>>> = {
   general: ["Game là dễ! Thua rồi nhé!", "Alo 115, có ca cấp cứu!"],
 };
 
+function normalizedVoiceLanguage(language: string): string {
+  return language.trim().toLowerCase().replaceAll("_", "-");
+}
+
+/**
+ * Pick a real Vietnamese voice instead of relying on the browser's fallback.
+ * Chrome/Edge often return an empty voice list until `voiceschanged` fires,
+ * so this helper is intentionally exported and kept pure for deterministic
+ * tests.
+ */
+export function pickVietnameseVoice(
+  voices: readonly Pick<SpeechSynthesisVoice, "lang" | "name">[],
+): Pick<SpeechSynthesisVoice, "lang" | "name"> | null {
+  const vietnamese = voices.filter((voice) => {
+    const language = normalizedVoiceLanguage(voice.lang);
+    return language === "vi" || language.startsWith("vi-") || /vietnamese|tiếng việt/i.test(voice.name);
+  });
+  return vietnamese.find((voice) => normalizedVoiceLanguage(voice.lang) === "vi-vn") ?? vietnamese[0] ?? null;
+}
+
+let voiceLoadPromise: Promise<SpeechSynthesisVoice | null> | null = null;
+
+function loadVietnameseVoice(): Promise<SpeechSynthesisVoice | null> {
+  if (typeof window === "undefined" || !("speechSynthesis" in window)) {
+    return Promise.resolve(null);
+  }
+
+  const synthesis = window.speechSynthesis;
+  const immediate = pickVietnameseVoice(synthesis.getVoices());
+  if (immediate) return Promise.resolve(immediate as SpeechSynthesisVoice);
+  if (voiceLoadPromise) return voiceLoadPromise;
+
+  voiceLoadPromise = new Promise<SpeechSynthesisVoice | null>((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      synthesis.removeEventListener("voiceschanged", finish);
+      const voice = pickVietnameseVoice(synthesis.getVoices());
+      resolve(voice as SpeechSynthesisVoice | null);
+    };
+    synthesis.addEventListener("voiceschanged", finish, { once: true });
+    // Some browsers never emit `voiceschanged` when no local voice exists.
+    // Stop waiting after a short grace period rather than using the wrong
+    // system voice.
+    window.setTimeout(finish, 1_200);
+  }).finally(() => {
+    voiceLoadPromise = null;
+  });
+  return voiceLoadPromise;
+}
+
 export function speakVietnamese(text: string, enabled: boolean): void {
-  if (!enabled || typeof window === "undefined" || !("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
-  const utterance = new SpeechSynthesisUtterance(text);
-  utterance.lang = "vi-VN";
-  utterance.rate = 1.06;
-  utterance.pitch = 0.92;
-  const voice = window.speechSynthesis
-    .getVoices()
-    .find((candidate) => candidate.lang.toLowerCase().startsWith("vi"));
-  if (voice) utterance.voice = voice;
-  window.speechSynthesis.speak(utterance);
+  if (
+    !enabled ||
+    typeof window === "undefined" ||
+    !("speechSynthesis" in window) ||
+    typeof SpeechSynthesisUtterance === "undefined"
+  ) {
+    return;
+  }
+  const synthesis = window.speechSynthesis;
+  void loadVietnameseVoice().then((voice) => {
+    if (!voice || !enabled) return;
+    synthesis.cancel();
+    const utterance = new SpeechSynthesisUtterance(text);
+    utterance.lang = "vi-VN";
+    utterance.voice = voice;
+    utterance.rate = 1.06;
+    utterance.pitch = 0.92;
+    synthesis.speak(utterance);
+  });
 }
 
 export function playMoveSound(enabled: boolean): void {

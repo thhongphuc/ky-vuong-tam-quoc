@@ -1,6 +1,6 @@
 # Kiến trúc Kỳ Vương Tam Quốc
 
-Tài liệu này mô tả bản local hiện tại và đường nâng cấp thành multiplayer Internet trên Vercel. Các nhận định dịch vụ được kiểm tra ngày 29/07/2026.
+Tài liệu này mô tả gameplay local, multiplayer Internet đã triển khai bằng Supabase và cách deploy trên Vercel. Các nhận định dịch vụ được kiểm tra ngày 29/07/2026.
 
 ## 1. Mục tiêu kỹ thuật
 
@@ -8,7 +8,7 @@ Tài liệu này mô tả bản local hiện tại và đường nâng cấp th�
 - Gameplay local không phụ thuộc database, tài khoản hay API key.
 - Engine thuần TypeScript, dùng chung được cho UI, AI, test và backend xác thực.
 - Giao diện không khóa main thread khi AI cấp cao tính nước.
-- Realtime được tách thành adapter. Bản local dùng `BroadcastChannel`; production dùng Supabase Realtime.
+- Realtime được tách thành adapter. Khi thiếu env, app dùng `BroadcastChannel`; khi có Supabase, app dùng Anonymous Auth, Route Handlers và Postgres Changes.
 
 ## 2. Stack
 
@@ -21,7 +21,7 @@ Tài liệu này mô tả bản local hiện tại và đường nâng cấp th�
 | AI | Negamax alpha-beta trong Web Worker | 5 cấp khó, time budget, cache thế cờ |
 | Audio | Web Audio API, Speech Synthesis | Tiếng cạch gỗ, impact và voice Việt |
 | Local room | BroadcastChannel, sessionStorage | Đồng bộ hai tab trên cùng origin |
-| Production room | Supabase Auth, Postgres, Realtime | Identity, nguồn trạng thái chuẩn, Broadcast, Presence |
+| Production room | Supabase Auth, Postgres, Realtime | Identity, trạng thái chuẩn, RLS và Postgres Changes |
 | Host | Vercel | Next.js web và Route Handlers |
 
 ## 3. Cấu trúc thư mục
@@ -30,6 +30,7 @@ Tài liệu này mô tả bản local hiện tại và đường nâng cấp th�
 .
 ├─ src/
 │  ├─ app/
+│  │  ├─ api/rooms/                 Tạo/vào phòng, nước đi, reset và chat
 │  │  ├─ layout.tsx                 Metadata và root layout
 │  │  ├─ page.tsx                   Chế độ vượt ải
 │  │  ├─ room/[roomId]/page.tsx     Phòng qua link
@@ -38,10 +39,13 @@ Tài liệu này mô tả bản local hiện tại và đường nâng cấp th�
 │  │  ├─ GameApp.tsx                Orchestrator gameplay, AI, phòng, chat
 │  │  └─ XiangqiBoard.tsx           Canvas board và quân cờ DOM
 │  ├─ hooks/
-│  │  └─ useLocalRoom.ts            Adapter realtime local
+│  │  ├─ useLocalRoom.ts            Adapter realtime local
+│  │  └─ useRoom.ts                 Chọn Supabase online hoặc fallback local
 │  ├─ lib/
 │  │  ├─ game-audio.ts              SFX và voice-over
 │  │  ├─ progression.ts             Mở khóa ải, điểm local
+│  │  ├─ rooms/                     Protocol và type phòng dùng chung
+│  │  ├─ supabase/                  Browser client và server-only client
 │  │  └─ xiangqi/
 │  │     ├─ types.ts                Kiểu Board, Piece, Move, GameState
 │  │     ├─ board.ts                Thế khai cuộc, helper cung và sông
@@ -51,9 +55,9 @@ Tài liệu này mô tả bản local hiện tại và đường nâng cấp th�
 │  │     └─ ai.ts                    5 profile AI và search
 │  └─ workers/
 │     └─ xiangqi-ai.worker.ts       Tách tính AI khỏi main thread
-├─ tests/
-│  ├─ xiangqi-engine.test.ts        18 test luật
-│  └─ ai.test.ts                    7 test AI
+├─ supabase/migrations/             Schema, constraint, RLS và Realtime publication
+├─ scripts/smoke-online-room.mjs    Smoke test live và tự dọn dữ liệu
+├─ tests/                           68 test engine, UI flow, audio voice và room protocol
 └─ docs/ARCHITECTURE.md
 ```
 
@@ -160,11 +164,11 @@ Canvas chỉ vẽ vật liệu bàn, đường kẻ, cung, sông và dấu vị 
 ### Audio
 
 - Tiếng đặt quân và va chạm được tổng hợp bằng Oscillator/Gain, không tải MP3.
-- Voice dùng `SpeechSynthesisUtterance` với `lang = vi-VN`.
+- Voice dùng `SpeechSynthesisUtterance` với `lang = vi-VN`, chờ sự kiện `voiceschanged` và chỉ phát khi tìm được voice tiếng Việt; không rơi về giọng mặc định khác ngôn ngữ.
 - Browser chỉ cho phát audio sau user gesture, nên âm đầu tiên được kích hoạt từ thao tác đi quân.
 - Hai công tắc `Âm thanh` và `Cà khịa` độc lập.
 
-## 8. Multiplayer local hiện tại
+## 8. Multiplayer local fallback
 
 `useLocalRoom` dùng một channel theo room id:
 
@@ -183,9 +187,9 @@ Message hỗ trợ:
 
 Tab đầu ghi player id vào `localStorage` và nhận ghế Đỏ. Player id của mỗi tab nằm trong `sessionStorage`, nên tab thứ hai nhận ghế Đen. Sau handshake, chủ phòng gửi snapshot. Nước remote chỉ được áp nếu `expectedPly === local.ply`; sai phiên bản sẽ yêu cầu sync lại.
 
-Đây là công cụ test local, không phải bảo mật production. Client vẫn là nguồn trạng thái và BroadcastChannel không đi qua Internet.
+Adapter này chỉ được chọn khi thiếu env Supabase. Đây là công cụ test local, không phải bảo mật production: client vẫn là nguồn trạng thái và BroadcastChannel không đi qua Internet.
 
-## 9. Kiến trúc multiplayer production
+## 9. Multiplayer production đã triển khai
 
 ### 9.1 Lựa chọn
 
@@ -207,24 +211,24 @@ flowchart TB
   B["Browser B"] -->|"HTTPS intent"| API
   API --> Auth["Xác minh Supabase JWT"]
   Auth --> Engine["Engine Cờ Tướng phía server"]
-  Engine --> RPC["Postgres RPC transaction"]
-  RPC --> DB[("games + moves + members")]
-  DB --> Trigger["DB trigger"]
-  Trigger --> State["Private Realtime Broadcast"]
+  Engine --> CAS["Compare-and-set theo version"]
+  CAS --> DB[("games + members + messages")]
+  DB --> State["Realtime Postgres Changes + RLS"]
   State --> A
   State --> B
-  A <-->|"Sticker + Presence"| Lounge["Private lounge channel"]
-  B <-->|"Sticker + Presence"| Lounge
+  A <-->|"Sticker qua API + Realtime"| Lounge["room_messages"]
+  B <-->|"Sticker qua API + Realtime"| Lounge
 ```
 
 Client chỉ gửi ý định:
 
 ```json
 {
-  "clientMoveId": "uuid",
-  "expectedVersion": 17,
-  "from": { "x": 7, "y": 7 },
-  "to": { "x": 7, "y": 4 }
+  "expectedPly": 17,
+  "move": {
+    "from": { "x": 7, "y": 7 },
+    "to": { "x": 7, "y": 4 }
+  }
 }
 ```
 
@@ -232,50 +236,45 @@ Server không tin board, màu quân, lượt, captured piece, notation, kết qu
 
 ### 9.3 Tạo link phòng
 
-1. Client anonymous sign-in để nhận UUID.
-2. `POST /api/rooms` sinh 24 byte random và mã hóa base64url.
+1. Chủ phòng nhập tên; client anonymous sign-in theo từng tab để nhận UUID riêng.
+2. `POST /api/rooms` gửi tên đã chuẩn hóa, sinh 24 byte random và mã hóa base64url.
 3. Database chỉ lưu hash hoặc HMAC của invite token.
 4. Link có dạng `/room/<opaque-token>`, không dùng `ABC123` làm capability chính.
-5. Người thứ hai gọi `POST /api/rooms/join`.
-6. Transaction `FOR UPDATE` kiểm tra phòng chờ, hạn dùng và ghế trống.
-7. Unique constraint `(game_id, seat)` chống hai người chiếm cùng ghế.
+5. Người thứ hai mở link, nhập tên rồi gọi `POST /api/rooms/join`.
+6. API kiểm tra phòng chờ, hạn 24 giờ và ghế trống.
+7. Partial unique index cho ghế Đỏ/Đen chống hai người chiếm cùng ghế; người tiếp theo là khán giả.
 
 ### 9.4 Mô hình dữ liệu
 
 ```text
-games
+xiangqi_games
   id uuid primary key
-  invite_hash bytea unique
   status waiting | active | finished | expired
-  position jsonb
-  side_to_move red | black
+  state jsonb (board + turn + ply + history)
   version bigint
-  ply integer
   red_user_id uuid
   black_user_id uuid
-  winner_user_id uuid nullable
+  winner red | black | null
   result_reason text nullable
   expires_at timestamptz
 
-game_members
+xiangqi_room_invites
+  game_id uuid primary key
+  invite_hash text unique (HMAC-SHA256)
+
+xiangqi_game_members
   game_id uuid
   user_id uuid
-  seat red | black
+  seat red | black | spectator
+  display_name text (1..24 ký tự)
   primary key (game_id, user_id)
-  unique (game_id, seat)
 
-moves
+xiangqi_room_messages
+  id uuid primary key
   game_id uuid
-  ply integer
-  actor_id uuid
-  client_move_id uuid
-  from_square text
-  to_square text
-  notation text
-  captured_piece text nullable
-  position_hash text
-  unique (game_id, ply)
-  unique (game_id, actor_id, client_move_id)
+  sender_id uuid
+  text sticker allowlist
+  created_at timestamptz
 ```
 
 ### 9.5 Commit một nước đi
@@ -285,21 +284,22 @@ Route Handler thực hiện theo thứ tự:
 1. Xác minh JWT và membership.
 2. Kiểm tra ghế, trạng thái trận và lượt.
 3. Đọc position và version chuẩn.
-4. Dùng cùng engine để gọi `isLegalMove`.
-5. RPC khóa row, kiểm tra lại `expectedVersion` và idempotency key.
-6. Tăng version, ghi move immutable, cập nhật position.
-7. Tính checkmate, winner và điểm đúng một lần.
-8. DB trigger phát state sau khi transaction commit.
+4. Dùng cùng engine để `applyMove` có validation đầy đủ.
+5. Update row với điều kiện `version = phiên_bản_đã_đọc`; nếu không còn khớp thì trả `409`.
+6. Tăng version, cập nhật snapshot cùng toàn bộ lịch sử nước đi.
+7. Tính checkmate/winner phía server.
+8. Realtime phát row mới sau khi commit.
 
-Version sai trả `409 Conflict`; client tải snapshot mới. Cách này xử double-click, retry, hai tab cùng thao tác và giả mạo board.
+Ply/version sai trả `409 Conflict`; client cưỡng bức thay snapshot để hoàn tác optimistic UI. Cách này xử double-click, retry, hai tab cùng thao tác và giả mạo board.
 
 ### 9.6 Channel và RLS
 
-- `game:<id>:state`: thành viên chỉ được đọc Broadcast; chỉ DB trigger được phát state chuẩn.
-- `game:<id>:lounge`: thành viên được đọc và gửi sticker/chat có giới hạn.
-- `game:<id>:presence`: chỉ giữ user id, ghế và online state.
+- `xiangqi_games`: client subscribe UPDATE có filter theo game id.
+- `xiangqi_room_messages`: client subscribe INSERT có filter theo game id.
+- Tên nằm trên membership; response session chỉ trả tên Đỏ/Đen, không trả UUID anonymous.
+- Client được grant `SELECT` nhưng không được `INSERT/UPDATE/DELETE`; mọi ghi đi qua server secret.
 
-Tất cả channel đặt `private: true`. Policy trên `realtime.messages` kiểm tra `auth.uid()` thuộc `game_members` và `realtime.topic()` đúng game. Không dùng Presence để xử thua vì tab nền và mạng di động có thể mất heartbeat.
+RLS gọi `is_xiangqi_game_member(game_id)` và chỉ cho `auth.uid()` là thành viên đọc row. Bảng invite không có policy client nên HMAC không bị đọc qua Data API. Không dùng Presence để xử thua vì tab nền và mạng di động có thể mất heartbeat.
 
 ### 9.7 Reconnect
 
@@ -307,21 +307,20 @@ Sau mỗi lần subscribe lại:
 
 1. Khóa thao tác đi quân.
 2. Tải snapshot authoritative.
-3. Chỉ áp event có `version > localVersion`.
-4. Tải các move sau `lastPly` nếu UI cần phục hồi lịch sử.
-5. Mở lại thao tác khi snapshot và subscription cùng sẵn sàng.
+3. Nhận snapshot chứa state và history đầy đủ.
+4. Nếu optimistic move bị server từ chối, cưỡng bức thay state dù ply server thấp hơn.
+5. Mở lại thao tác khi đối thủ đã nhận ghế Đen.
 
-Broadcast replay chỉ là tối ưu. Postgres snapshot luôn là nguồn sự thật.
+Realtime chỉ là cơ chế báo thay đổi. Postgres snapshot luôn là nguồn sự thật.
 
-## 10. API production đề xuất
+## 10. API production hiện có
 
 ```text
 POST /api/rooms
 POST /api/rooms/join
-GET  /api/games/:id
-POST /api/games/:id/moves
-POST /api/games/:id/resign
-POST /api/games/:id/draw-offer
+POST /api/rooms/move
+POST /api/rooms/reset
+POST /api/rooms/chat
 ```
 
 Mọi response game dùng `Cache-Control: private, no-store`.
@@ -349,11 +348,12 @@ Trình tự deploy:
 
 1. Tạo Supabase project cùng region gần Vercel Function.
 2. Bật anonymous auth và CAPTCHA nếu public.
-3. Chạy migration bảng, constraint, RPC, trigger và RLS.
-4. Tắt public Realtime channels.
-5. Khai báo env riêng cho Development, Preview và Production.
-6. Chạy `pnpm test && pnpm build`.
-7. Deploy Vercel và kiểm tra reconnect bằng hai mạng khác nhau.
+3. Chạy `supabase/migrations/202607290001_online_rooms.sql` để tạo bảng, constraint, RLS và Realtime publication.
+4. Chạy tiếp `supabase/migrations/202607290002_room_player_names.sql` để thêm tên người chơi và backfill phòng cũ.
+5. Xác nhận Anonymous Auth dùng role `authenticated` và RLS không có policy ghi từ client.
+6. Khai báo env riêng cho Development, Preview và Production.
+7. Chạy `pnpm test`, `pnpm build` và smoke test live.
+8. Deploy Vercel và kiểm tra link bằng hai tab mới hoặc hai thiết bị khác nhau.
 
 Tài liệu liên quan:
 

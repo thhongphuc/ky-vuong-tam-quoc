@@ -9,8 +9,13 @@ import {
   useMemo,
   useRef,
   useState,
+  type FormEvent,
 } from "react";
-import { useLocalRoom } from "@/hooks/useLocalRoom";
+import {
+  createRoomInvite,
+  isSupabaseRoomConfigured,
+  useRoom,
+} from "@/hooks/useRoom";
 import {
   AI_PROFILES,
   applyMove,
@@ -26,6 +31,7 @@ import {
   type Position,
 } from "@/lib/xiangqi";
 import {
+  pickVietnameseVoice,
   playCaptureSound,
   playCheckSound,
   playMoveSound,
@@ -38,6 +44,8 @@ import {
   recordVictory,
   type CampaignProgress,
 } from "@/lib/progression";
+import { parsePlayerName, PLAYER_NAME_MAX_LENGTH } from "@/lib/rooms/protocol";
+import type { RoomPlayers } from "@/lib/rooms/types";
 import { describeLegalMoveHint, XiangqiBoard } from "./XiangqiBoard";
 
 type GameMode = "campaign" | "room";
@@ -56,6 +64,36 @@ interface ChatMessage {
 
 interface AITauntBubble extends AICaptureTaunt {
   readonly id: string;
+}
+
+type NameDialogIntent = "create" | "join";
+
+const DEFAULT_ROOM_PLAYERS: RoomPlayers = {
+  red: "Chủ phòng",
+  black: null,
+};
+
+function roomNameStorageKey(roomId: string): string {
+  return `ky-vuong-room-name:${roomId}`;
+}
+
+function readStoredRoomName(roomId: string | undefined): string {
+  if (!roomId || typeof window === "undefined") return "";
+  try {
+    return window.sessionStorage.getItem(roomNameStorageKey(roomId)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function storeRoomName(roomId: string | undefined, name: string): void {
+  if (!roomId || typeof window === "undefined") return;
+  try {
+    window.sessionStorage.setItem(roomNameStorageKey(roomId), name);
+  } catch {
+    // Private browsing can disable storage. The in-memory state still lets
+    // the current tab join the room.
+  }
 }
 
 const LEVEL_COPY: ReadonlyArray<{
@@ -159,12 +197,20 @@ function resultTitle(state: GameState): string {
 
 export function GameApp({ mode, roomId }: GameAppProps) {
   const router = useRouter();
+  const [roomName, setRoomName] = useState("");
+  const [roomNameReady, setRoomNameReady] = useState(mode !== "room");
+  const [nameDialog, setNameDialog] = useState<NameDialogIntent | null>(null);
+  const [nameDraft, setNameDraft] = useState("");
+  const [nameError, setNameError] = useState<string | null>(null);
+  const [savingName, setSavingName] = useState(false);
   const {
     seat: roomSeat,
     status: roomStatus,
     lastMessage: roomMessage,
     send: sendRoom,
-  } = useLocalRoom(mode === "room" ? roomId : undefined);
+    error: roomError,
+    players: roomPlayers = DEFAULT_ROOM_PLAYERS,
+  } = useRoom(mode === "room" ? roomId : undefined, mode === "room" ? roomName : undefined);
   const [game, setGame] = useState<GameState>(() => createInitialState());
   const gameRef = useRef(game);
   const [level, setLevel] = useState<AILevel>(1);
@@ -179,8 +225,11 @@ export function GameApp({ mode, roomId }: GameAppProps) {
   const [sideTab, setSideTab] = useState<SideTab>("moves");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
+  const [vietnameseVoiceAvailable, setVietnameseVoiceAvailable] = useState<boolean | null>(null);
   const [copied, setCopied] = useState(false);
   const [roomUrl, setRoomUrl] = useState("");
+  const [creatingRoom, setCreatingRoom] = useState(false);
+  const [roomActionError, setRoomActionError] = useState<string | null>(null);
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: "welcome",
@@ -198,6 +247,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
   const canMove =
     !thinking &&
     status.winner === null &&
+    (mode !== "room" || (roomNameReady && roomStatus === "connected")) &&
     activeColor !== "spectator" &&
     game.turn === activeColor;
   const legalMoves = useMemo(
@@ -222,11 +272,65 @@ export function GameApp({ mode, roomId }: GameAppProps) {
       ? "Bạn · phe Đỏ"
       : roomSeat === "spectator"
         ? "Bạn · khán giả"
-        : `Bạn · phe ${roomSeat === "red" ? "Đỏ" : "Đen"}`;
+        : `${roomName || "Bạn"} · phe ${roomSeat === "red" ? "Đỏ" : "Đen"}`;
+  const playerDisplayName =
+    mode === "campaign"
+      ? "Bạn"
+      : roomSeat === "red"
+        ? roomPlayers.red
+        : roomSeat === "black"
+          ? (roomPlayers.black ?? roomName) || "Bạn"
+          : roomName || "Khán giả";
+  const opponentDisplayName =
+    mode === "campaign"
+      ? `Máy · ${level}`
+      : roomSeat === "red"
+        ? roomPlayers.black ?? "Đối thủ"
+        : roomSeat === "black"
+          ? roomPlayers.red
+          : roomPlayers.black ?? roomPlayers.red ?? "Đối thủ";
 
   useEffect(() => {
     gameRef.current = game;
   }, [game]);
+
+  useEffect(() => {
+    if (typeof window === "undefined") return;
+    if (!("speechSynthesis" in window)) {
+      const timer = globalThis.setTimeout(() => setVietnameseVoiceAvailable(false), 0);
+      return () => globalThis.clearTimeout(timer);
+    }
+
+    const synthesis = window.speechSynthesis;
+    const inspectVoices = () => {
+      const voices = synthesis.getVoices();
+      if (voices.length > 0) setVietnameseVoiceAvailable(Boolean(pickVietnameseVoice(voices)));
+    };
+    const initialTimer = window.setTimeout(inspectVoices, 0);
+    const fallbackTimer = window.setTimeout(() => {
+      setVietnameseVoiceAvailable(Boolean(pickVietnameseVoice(synthesis.getVoices())));
+    }, 1_400);
+    synthesis.addEventListener("voiceschanged", inspectVoices);
+    return () => {
+      window.clearTimeout(initialTimer);
+      window.clearTimeout(fallbackTimer);
+      synthesis.removeEventListener("voiceschanged", inspectVoices);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (mode !== "room") {
+      return;
+    }
+    const hydrationTimer = window.setTimeout(() => {
+      const storedName = parsePlayerName(readStoredRoomName(roomId)) ?? "";
+      setRoomName(storedName);
+      setNameDraft(storedName);
+      setRoomNameReady(true);
+      if (!storedName) setNameDialog("join");
+    }, 0);
+    return () => window.clearTimeout(hydrationTimer);
+  }, [mode, roomId]);
 
   useEffect(() => {
     const hydrationTimer = window.setTimeout(() => {
@@ -431,9 +535,40 @@ export function GameApp({ mode, roomId }: GameAppProps) {
     resetGame();
   }
 
-  function createRoom(): void {
-    const id = makeId().replaceAll("-", "").slice(0, 12);
-    router.push(`/room/${id}`);
+  function openCreateRoomDialog(): void {
+    setNameError(null);
+    setNameDraft(roomName || "");
+    setNameDialog("create");
+  }
+
+  async function submitName(event: FormEvent<HTMLFormElement>): Promise<void> {
+    event.preventDefault();
+    const normalizedName = parsePlayerName(nameDraft);
+    if (!normalizedName) {
+      setNameError(`Tên phải có 1–${PLAYER_NAME_MAX_LENGTH} ký tự, không chứa ký tự xuống dòng.`);
+      return;
+    }
+
+    setNameError(null);
+    setSavingName(true);
+    setRoomActionError(null);
+    if (nameDialog === "create") setCreatingRoom(true);
+    try {
+      if (nameDialog === "create") {
+        const token = await createRoomInvite(normalizedName);
+        storeRoomName(token, normalizedName);
+        router.push(`/room/${encodeURIComponent(token)}`);
+      } else {
+        storeRoomName(roomId, normalizedName);
+        setRoomName(normalizedName);
+        setNameDialog(null);
+      }
+    } catch (reason) {
+      setNameError(reason instanceof Error ? reason.message : "Không thể vào phòng.");
+    } finally {
+      setCreatingRoom(false);
+      setSavingName(false);
+    }
   }
 
   async function copyRoomLink(): Promise<void> {
@@ -478,8 +613,12 @@ export function GameApp({ mode, roomId }: GameAppProps) {
     ? resultTitle(game)
     : thinking
       ? "Đối thủ đang tính nước"
+      : mode === "room" && !roomNameReady
+        ? "Nhập tên để vào phòng"
+        : mode === "room" && roomStatus === "waiting"
+          ? "Chờ đối thủ vào phòng"
       : game.turn === activeColor
-        ? "Đến lượt bạn"
+        ? mode === "room" ? `Đến lượt ${playerDisplayName}` : "Đến lượt bạn"
         : `Lượt quân ${game.turn === "red" ? "Đỏ" : "Đen"}`;
 
   return (
@@ -497,8 +636,13 @@ export function GameApp({ mode, roomId }: GameAppProps) {
           <Link className={mode === "campaign" ? "is-active" : ""} href="/">
             Vượt ải
           </Link>
-          <button className={mode === "room" ? "is-active" : ""} type="button" onClick={createRoom}>
-            Đấu bạn
+          <button
+            className={mode === "room" ? "is-active" : ""}
+            type="button"
+            onClick={openCreateRoomDialog}
+            disabled={savingName || creatingRoom}
+          >
+            {creatingRoom ? "Đang tạo…" : "Đấu bạn"}
           </button>
         </nav>
 
@@ -515,12 +659,15 @@ export function GameApp({ mode, roomId }: GameAppProps) {
             {soundEnabled ? "Âm thanh: Bật" : "Âm thanh: Tắt"}
           </button>
           <button
-            className={`utility-button${voiceEnabled ? " is-on" : ""}`}
+            className={`utility-button${voiceEnabled ? " is-on" : ""}${vietnameseVoiceAvailable === false ? " is-missing" : ""}`}
             type="button"
             onClick={() => setVoiceEnabled((value) => !value)}
             aria-pressed={voiceEnabled}
+            title="Cà khịa chỉ đọc khi trình duyệt có voice tiếng Việt (vi-VN)"
           >
-            {voiceEnabled ? "Cà khịa: Bật" : "Cà khịa: Tắt"}
+            {voiceEnabled
+              ? vietnameseVoiceAvailable === false ? "Cà khịa: Thiếu voice Việt" : "Cà khịa: Bật"
+              : "Cà khịa: Tắt"}
           </button>
         </div>
       </header>
@@ -566,13 +713,21 @@ export function GameApp({ mode, roomId }: GameAppProps) {
               <div className={`connection-state state-${roomStatus}`}>
                 <span aria-hidden="true" />
                 {roomStatus === "connected"
-                  ? "Đã có đối thủ"
+                  ? "Đã có đối thủ online"
+                  : roomStatus === "error"
+                    ? "Không thể kết nối phòng"
                   : roomStatus === "unsupported"
                     ? "Trình duyệt không hỗ trợ phòng local"
-                    : "Đang chờ đối thủ"}
+                    : roomNameReady
+                      ? "Đang chờ đối thủ nhập tên và vào phòng"
+                      : "Đang chuẩn bị phòng"}
               </div>
               <p>
-                Bạn cầm quân <b>{roomSeat === "red" ? "Đỏ" : roomSeat === "black" ? "Đen" : "khán giả"}</b>.
+                Bạn là <b>{playerDisplayName}</b>, cầm quân <b>{roomSeat === "red" ? "Đỏ" : roomSeat === "black" ? "Đen" : "khán giả"}</b>.
+              </p>
+              <p className="room-roster">
+                <span>Đỏ: <b>{roomPlayers.red}</b></span>
+                <span>Đen: <b>{roomPlayers.black ?? "Chờ khách"}</b></span>
               </p>
               <label htmlFor="room-link">Link mời bạn</label>
               <div className="invite-box">
@@ -582,7 +737,9 @@ export function GameApp({ mode, roomId }: GameAppProps) {
                 </button>
               </div>
               <p className="local-note">
-                Bản local: mở link này trong tab thứ hai trên cùng máy để thử realtime.
+                {roomError ?? roomActionError ?? (isSupabaseRoomConfigured()
+                  ? "Phòng online: gửi link này cho bạn bè trên thiết bị khác."
+                  : "Bản local: mở link này trong tab thứ hai trên cùng máy để thử realtime.")}
               </p>
             </div>
           )}
@@ -605,7 +762,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
                 height={56}
                 priority
               />
-              <span>Bạn</span>
+               <span>{playerDisplayName}</span>
             </div>
             <div className="battle-copy">
               <span>{mode === "campaign" ? `Ải ${level} · ${AI_PROFILES[level].name}` : `Phòng ${roomId}`}</span>
@@ -627,7 +784,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
                 width={56}
                 height={56}
               />
-              <span>{mode === "campaign" ? `Máy · ${level}` : "Đối thủ"}</span>
+              <span>{opponentDisplayName}</span>
             </div>
             {aiTaunt ? (
               <div className="ai-taunt-bubble" key={aiTaunt.id} role="status" aria-live="polite">
@@ -653,7 +810,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
               lastMove={lastMove}
               captureAt={captureAt}
               flipped={flipped}
-              disabled={!hydrated || thinking || Boolean(status.winner)}
+              disabled={!hydrated || !canMove || Boolean(status.winner)}
               onSquareClick={handleSquareClick}
             />
 
@@ -709,7 +866,11 @@ export function GameApp({ mode, roomId }: GameAppProps) {
                   : mode === "campaign"
                     ? aiDetails
                     : roomStatus === "connected"
-                      ? "Đồng bộ giữa hai tab"
+                      ? isSupabaseRoomConfigured()
+                        ? "Supabase Realtime đang đồng bộ hai người chơi"
+                        : "Đồng bộ giữa hai tab"
+                      : roomStatus === "error"
+                        ? roomError ?? "Không thể kết nối phòng"
                       : roomStatus === "unsupported"
                         ? "Hãy dùng trình duyệt hỗ trợ BroadcastChannel"
                         : "Chờ kết nối"}
@@ -790,6 +951,64 @@ export function GameApp({ mode, roomId }: GameAppProps) {
         <span aria-hidden="true">印</span>
         <strong>Cường Bro</strong>
       </footer>
+
+      {nameDialog ? (
+        <div className="name-gate-backdrop">
+          <form
+            className="name-gate"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="room-name-title"
+            onSubmit={(event) => void submitName(event)}
+          >
+            <span className="name-gate-seal" aria-hidden="true">名</span>
+            <p className="eyebrow">{nameDialog === "create" ? "Mở bàn giao hữu" : "Vào phòng giao hữu"}</p>
+            <h1 id="room-name-title">
+              {nameDialog === "create" ? "Chủ phòng, bro tên gì?" : "Khách, bro tên gì?"}
+            </h1>
+            <p className="name-gate-copy">
+              Tên này sẽ hiện trên bàn cờ để hai người nhận ra nhau.
+            </p>
+            <label htmlFor="player-name">Tên hiển thị</label>
+            <input
+              id="player-name"
+              name="player-name"
+              value={nameDraft}
+              onChange={(event) => {
+                setNameDraft(event.target.value);
+                if (nameError) setNameError(null);
+              }}
+              maxLength={PLAYER_NAME_MAX_LENGTH}
+              autoComplete="nickname"
+              autoFocus
+              placeholder="Ví dụ: Cường Bro"
+              aria-invalid={Boolean(nameError)}
+              aria-describedby={nameError ? "player-name-error" : "player-name-help"}
+            />
+            <small id="player-name-help">1–{PLAYER_NAME_MAX_LENGTH} ký tự</small>
+            {nameError ? <p className="name-gate-error" id="player-name-error">{nameError}</p> : null}
+            <div className="name-gate-actions">
+              {nameDialog === "create" ? (
+                <button
+                  type="button"
+                  className="name-gate-cancel"
+                  onClick={() => setNameDialog(null)}
+                  disabled={savingName}
+                >
+                  Để sau
+                </button>
+              ) : (
+                <Link className="name-gate-cancel" href="/" onClick={() => setNameDialog(null)}>
+                  Về trang đầu
+                </Link>
+              )}
+              <button type="submit" className="primary-button" disabled={savingName}>
+                {savingName ? "Đang vào…" : nameDialog === "create" ? "Tạo phòng" : "Vào phòng"}
+              </button>
+            </div>
+          </form>
+        </div>
+      ) : null}
     </main>
   );
 }
