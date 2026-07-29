@@ -41,10 +41,17 @@ import { getAICaptureTaunt, type AICaptureTaunt } from "@/lib/ai-taunts";
 import {
   DEFAULT_PROGRESS,
   loadProgress,
+  mergeProgress,
   recordVictory,
+  syncCampaignProgress,
   type CampaignProgress,
 } from "@/lib/progression";
-import { parsePlayerName, PLAYER_NAME_MAX_LENGTH } from "@/lib/rooms/protocol";
+import {
+  parsePlayerName,
+  parseRoomChatText,
+  PLAYER_NAME_MAX_LENGTH,
+  ROOM_CHAT_MAX_LENGTH,
+} from "@/lib/rooms/protocol";
 import type { RoomPlayers } from "@/lib/rooms/types";
 import { describeLegalMoveHint, XiangqiBoard } from "./XiangqiBoard";
 
@@ -223,6 +230,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
   const [thinking, setThinking] = useState(false);
   const [aiDetails, setAiDetails] = useState("Chờ khai cuộc");
   const [sideTab, setSideTab] = useState<SideTab>("moves");
+  const [chatDraft, setChatDraft] = useState("");
   const [soundEnabled, setSoundEnabled] = useState(true);
   const [voiceEnabled, setVoiceEnabled] = useState(true);
   const [vietnameseVoiceAvailable, setVietnameseVoiceAvailable] = useState<boolean | null>(null);
@@ -333,12 +341,22 @@ export function GameApp({ mode, roomId }: GameAppProps) {
   }, [mode, roomId]);
 
   useEffect(() => {
+    let cancelled = false;
     const hydrationTimer = window.setTimeout(() => {
       setHydrated(true);
-      setProgress(loadProgress());
+      const savedProgress = loadProgress();
+      setProgress(savedProgress);
+      if (isSupabaseRoomConfigured()) {
+        void syncCampaignProgress(savedProgress).then((syncedProgress) => {
+          if (!cancelled) {
+            setProgress((current) => mergeProgress(current, syncedProgress));
+          }
+        });
+      }
       if (roomId) setRoomUrl(`${window.location.origin}/room/${roomId}`);
     }, 0);
     return () => {
+      cancelled = true;
       window.clearTimeout(hydrationTimer);
       if (captureTimer.current) window.clearTimeout(captureTimer.current);
       if (tauntTimer.current) window.clearTimeout(tauntTimer.current);
@@ -434,8 +452,14 @@ export function GameApp({ mode, roomId }: GameAppProps) {
       return;
     }
     awardedPly.current = game.ply;
-    setProgress((current) => recordVictory(current, level));
-  }, [game.ply, level, mode, status.winner]);
+    const next = recordVictory(progress, level);
+    setProgress(next);
+    if (next !== progress && isSupabaseRoomConfigured()) {
+      void syncCampaignProgress(next).then((syncedProgress) => {
+        setProgress((current) => mergeProgress(current, syncedProgress));
+      });
+    }
+  }, [game.ply, level, mode, progress, status.winner]);
 
   useEffect(() => {
     if (mode !== "room" || !roomMessage) return;
@@ -591,10 +615,10 @@ export function GameApp({ mode, roomId }: GameAppProps) {
     window.setTimeout(() => setCopied(false), 1_500);
   }
 
-  function sendSticker(sticker: (typeof STICKERS)[number]): void {
-    setMessages((items) => [...items, { id: makeId(), author: "you", text: sticker }]);
+  function sendChatContent(text: string): void {
+    setMessages((items) => [...items, { id: makeId(), author: "you", text }]);
     if (mode === "room") {
-      sendRoom({ type: "chat", text: sticker });
+      sendRoom({ type: "chat", text });
       return;
     }
     window.setTimeout(() => {
@@ -607,6 +631,18 @@ export function GameApp({ mode, roomId }: GameAppProps) {
         },
       ]);
     }, 520);
+  }
+
+  function sendSticker(sticker: (typeof STICKERS)[number]): void {
+    sendChatContent(sticker);
+  }
+
+  function submitChat(event: FormEvent<HTMLFormElement>): void {
+    event.preventDefault();
+    const text = parseRoomChatText(chatDraft);
+    if (!text) return;
+    setChatDraft("");
+    sendChatContent(text);
   }
 
   const turnLabel = status.winner
@@ -897,7 +933,7 @@ export function GameApp({ mode, roomId }: GameAppProps) {
               className={sideTab === "chat" ? "is-active" : ""}
               onClick={() => setSideTab("chat")}
             >
-              Cà khịa <span>{messages.length}</span>
+              Chat <span>{messages.length}</span>
             </button>
           </div>
 
@@ -935,9 +971,34 @@ export function GameApp({ mode, roomId }: GameAppProps) {
                   </div>
                 ))}
               </div>
+              <form className="chat-compose" onSubmit={submitChat}>
+                <input
+                  aria-label="Tin nhắn phòng đấu"
+                  value={chatDraft}
+                  onChange={(event) => setChatDraft(event.target.value)}
+                  placeholder="Nhắn đối thủ…"
+                  maxLength={ROOM_CHAT_MAX_LENGTH}
+                  disabled={mode === "room" && roomStatus !== "connected"}
+                />
+                <button
+                  type="submit"
+                  disabled={
+                    !parseRoomChatText(chatDraft) ||
+                    (mode === "room" && roomStatus !== "connected")
+                  }
+                >
+                  Gửi
+                </button>
+              </form>
               <div className="sticker-bar" aria-label="Gửi sticker">
                 {STICKERS.map((sticker) => (
-                  <button type="button" onClick={() => sendSticker(sticker)} key={sticker} aria-label={`Gửi ${sticker}`}>
+                  <button
+                    type="button"
+                    onClick={() => sendSticker(sticker)}
+                    key={sticker}
+                    aria-label={`Gửi ${sticker}`}
+                    disabled={mode === "room" && roomStatus !== "connected"}
+                  >
                     {sticker}
                   </button>
                 ))}

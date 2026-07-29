@@ -27,9 +27,11 @@ Không cần biến môi trường để chơi với AI hoặc thử fallback ph
 ## Cấu hình phòng online Supabase
 
 1. Tạo Supabase project và bật **Authentication → Providers → Anonymous Sign-Ins**.
-2. Mở **SQL Editor**, chạy hai migration theo thứ tự:
+2. Mở **SQL Editor**, chạy bốn migration theo thứ tự:
    - [schema phòng online](supabase/migrations/202607290001_online_rooms.sql)
    - [tên chủ phòng và khách](supabase/migrations/202607290002_room_player_names.sql)
+   - [Broadcast độ trễ thấp cho nước đi và chat](supabase/migrations/202607290003_room_realtime_broadcast.sql)
+   - [tiến độ vượt ải theo thiết bị ẩn danh](supabase/migrations/202607290004_campaign_progress.sql)
 3. Sao chép `.env.example` thành `.env.local`, rồi điền:
 
 ```env
@@ -66,7 +68,7 @@ npm run build
 npm start
 ```
 
-Hiện có 68 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa, chọn voice Việt và protocol phòng local/online.
+Hiện có 80 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa, chọn voice Việt, tiến độ và protocol phòng local/online.
 
 ## Đã triển khai
 
@@ -77,19 +79,21 @@ Hiện có 68 test cho engine, AI, gameplay, ánh xạ bàn cờ, cà khịa, ch
 - Ký pháp Việt như `Pháo 2 Tấn 5`, `Xe 9 Bình 8`.
 - 5 cấp AI, từ random có chủ ý đến alpha-beta sâu dần.
 - AI cấp cao chạy trong Web Worker để không khóa giao diện.
-- Mở khóa ải và cộng điểm một lần cho mỗi tướng bị hạ, lưu bằng `localStorage`.
+- Mở khóa ải và cộng điểm một lần cho mỗi tướng bị hạ; lưu local tức thời rồi hợp nhất lên Supabase bằng cookie thiết bị ẩn danh.
 - Canvas vẽ bàn cờ, quân cờ DOM hỗ trợ focus và animation.
 - Avatar Tam Quốc riêng cho người chơi và máy.
 - Âm thanh tổng hợp bằng Web Audio API, voice cà khịa bằng Speech Synthesis.
 - Máy tự thả icon và câu cà khịa theo loại quân vừa ăn, đồng thời lưu vào chat.
 - Hiệu ứng chọn quân, gợi ý nước đi, ăn quân, rung bàn và banner chiếu Tướng.
-- Lịch sử nước đi, chat sticker và phòng online qua link.
+- Lịch sử nước đi, chat chữ/sticker và phòng online qua link; nước đi/chat dùng private Realtime Broadcast với Postgres Changes làm fallback rollout.
 - Supabase Anonymous Auth, RLS, server-authoritative move validation và Realtime reconnect.
 - Link mời 192-bit chỉ lưu HMAC trong database; ghế Đỏ/Đen được khóa bằng unique index.
 - Chủ phòng và khách đều nhập tên; tên được lưu theo từng membership trong phòng.
 - Supabase Auth dùng session riêng cho từng tab, nên mở link mời ở tab mới sẽ nhận đúng ghế Đen.
 - Fallback local tự chia tab đầu là Đỏ, tab thứ hai là Đen và tab tiếp theo là khán giả.
 - Responsive cho desktop, tablet và mobile, có `prefers-reduced-motion`.
+
+Trình duyệt không cho website đọc MAC address. Dự án cũng không dùng IP vì IP động và nhiều người có thể chung một mạng. Tiến độ server được gắn với cookie ngẫu nhiên `HttpOnly`, sau đó HMAC trước khi lưu database; xóa dữ liệu trình duyệt sẽ tạo một định danh mới.
 
 ## Giới hạn hiện tại
 

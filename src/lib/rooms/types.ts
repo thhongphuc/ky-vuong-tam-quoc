@@ -2,6 +2,7 @@ import type { GameState, Move } from "@/lib/xiangqi";
 
 export type RoomSeat = "red" | "black" | "spectator";
 export type RoomConnectionStatus = "waiting" | "connected" | "unsupported" | "error";
+export type OnlineRoomAction = "create" | "join" | "move" | "reset";
 
 /** Public names shown in a room. User ids are intentionally not exposed. */
 export interface RoomPlayers {
@@ -29,16 +30,32 @@ export interface OnlineRoomSession {
   readonly version: number;
   readonly hasOpponent: boolean;
   readonly players: RoomPlayers;
-  readonly lastAction: "create" | "join" | "move" | "reset";
+  readonly lastAction: OnlineRoomAction;
 }
 
 export interface OnlineRoomGameRow {
   readonly id: string;
   readonly state: GameState;
-  readonly version: number;
+  readonly version: number | string;
   readonly status: "waiting" | "active" | "finished" | "expired";
   readonly black_user_id: string | null;
-  readonly last_action: "create" | "join" | "move" | "reset";
+  readonly last_action: OnlineRoomAction;
+}
+
+/**
+ * Small authoritative snapshot emitted by Supabase Realtime Broadcast.
+ *
+ * The database trigger deliberately sends only the fields needed to paint the
+ * board. This avoids the extra `/api/rooms/join` round trip that the old
+ * Postgres Changes handler used after every move.
+ */
+export interface OnlineRoomGameBroadcast {
+  readonly game_id: string;
+  readonly state: GameState;
+  readonly version: number | string;
+  readonly status: "waiting" | "active" | "finished" | "expired";
+  readonly black_user_id: string | null;
+  readonly last_action: OnlineRoomAction;
 }
 
 export interface OnlineRoomMessageRow {
@@ -48,3 +65,5 @@ export interface OnlineRoomMessageRow {
   readonly text: string;
   readonly created_at: string;
 }
+
+export type OnlineRoomMessageBroadcast = OnlineRoomMessageRow;

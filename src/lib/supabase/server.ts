@@ -1,7 +1,7 @@
 import "server-only";
 
 import { createHmac } from "node:crypto";
-import { createClient, type SupabaseClient, type User } from "@supabase/supabase-js";
+import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { GameState } from "@/lib/xiangqi";
 import type { RoomPlayers, RoomSeat } from "@/lib/rooms/types";
 import { isValidRoomToken } from "@/lib/rooms/protocol";
@@ -47,19 +47,41 @@ function getSupabaseVerifier(): SupabaseClient {
   return verifierClient;
 }
 
-export async function authenticateRequest(request: Request): Promise<User> {
+export async function authenticateRequest(request: Request): Promise<{ readonly id: string }> {
   const authorization = request.headers.get("authorization") ?? "";
   const match = /^Bearer\s+(.+)$/i.exec(authorization);
   if (!match) throw new ApiError(401, "Thiếu phiên đăng nhập phòng.");
-  const { data, error } = await getSupabaseVerifier().auth.getUser(match[1]);
-  if (error || !data.user) throw new ApiError(401, "Phiên đăng nhập phòng không hợp lệ.");
-  return data.user;
+  const { data, error } = await getSupabaseVerifier().auth.getClaims(match[1]);
+  const claims = data?.claims;
+  const authenticatedAudience = claims?.aud === "authenticated" ||
+    (Array.isArray(claims?.aud) && claims.aud.includes("authenticated"));
+  if (
+    error ||
+    !claims ||
+    typeof claims.sub !== "string" ||
+    !claims.sub ||
+    claims.role !== "authenticated" ||
+    !authenticatedAudience
+  ) {
+    throw new ApiError(401, "Phiên đăng nhập phòng không hợp lệ.");
+  }
+  return { id: claims.sub };
 }
 
 export function inviteHash(token: string): string {
   if (!isValidRoomToken(token)) throw new ApiError(400, "Mã phòng không hợp lệ.");
   const pepper = requiredEnvironment("ROOM_INVITE_PEPPER");
   return createHmac("sha256", pepper).update(token).digest("hex");
+}
+
+export function campaignDeviceHash(deviceId: string): string {
+  if (!/^[A-Za-z0-9_-]{32}$/.test(deviceId)) {
+    throw new ApiError(400, "Mã thiết bị chiến dịch không hợp lệ.");
+  }
+  const pepper = requiredEnvironment("ROOM_INVITE_PEPPER");
+  return createHmac("sha256", pepper)
+    .update(`campaign-device:${deviceId}`)
+    .digest("hex");
 }
 
 export interface DatabaseGame {
@@ -139,6 +161,33 @@ export async function requireRoomMember(
   token: string,
   userId: string,
 ): Promise<{ game: DatabaseGame; seat: RoomSeat }> {
+  const admin = getSupabaseAdmin();
+  const { data: fastRoom, error: fastRoomError } = await admin
+    .rpc("get_xiangqi_room_for_member", {
+      target_invite_hash: inviteHash(token),
+      target_user_id: userId,
+    })
+    .maybeSingle();
+
+  if (!fastRoomError && fastRoom) {
+    const row = fastRoom as DatabaseGame & { readonly seat: RoomSeat };
+    if (new Date(row.expires_at).getTime() <= Date.now()) {
+      throw new ApiError(410, "Phòng đã hết hạn. Hãy tạo phòng mới.");
+    }
+    const { seat: fastSeat, ...game } = row;
+    return { game, seat: fastSeat };
+  }
+
+  // Rollout compatibility: code can deploy before migration 003 reaches a
+  // project. Unexpected RPC failures remain errors instead of being hidden.
+  if (
+    fastRoomError &&
+    fastRoomError.code !== "PGRST202" &&
+    fastRoomError.code !== "42883"
+  ) {
+    throw new ApiError(500, "Không thể xác minh thành viên phòng.");
+  }
+
   const game = await findGameByToken(token);
   const seat = await getRoomSeat(game.id, userId);
   if (!seat) throw new ApiError(403, "Bạn chưa tham gia phòng này.");

@@ -7,8 +7,7 @@ import {
   requestBody,
   requireRoomMember,
 } from "@/lib/supabase/server";
-
-const ALLOWED_STICKERS = new Set(["😂", "🍜", "❤️", "😱"]);
+import { parseRoomChatText } from "@/lib/rooms/protocol";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -18,9 +17,8 @@ export async function POST(request: Request): Promise<Response> {
     const user = await authenticateRequest(request);
     const body = await requestBody(request);
     if (typeof body.token !== "string") throw new ApiError(400, "Thiếu mã phòng.");
-    if (typeof body.text !== "string" || !ALLOWED_STICKERS.has(body.text)) {
-      throw new ApiError(400, "Sticker không hợp lệ.");
-    }
+    const text = parseRoomChatText(body.text);
+    if (!text) throw new ApiError(400, "Tin nhắn không hợp lệ.");
 
     const { game } = await requireRoomMember(body.token, user.id);
     const admin = getSupabaseAdmin();
@@ -33,14 +31,14 @@ export async function POST(request: Request): Promise<Response> {
       .gte("created_at", oneSecondAgo)
       .limit(1);
     if (recentError) throw new ApiError(500, "Không thể kiểm tra giới hạn chat.");
-    if (recent && recent.length > 0) throw new ApiError(429, "Gửi sticker chậm lại một chút nhé.");
+    if (recent && recent.length > 0) throw new ApiError(429, "Gửi tin nhắn chậm lại một chút nhé.");
 
     const { data, error } = await admin
       .from("xiangqi_room_messages")
-      .insert({ game_id: game.id, sender_id: user.id, text: body.text })
+      .insert({ game_id: game.id, sender_id: user.id, text })
       .select("id,game_id,sender_id,text,created_at")
       .single();
-    if (error) throw new ApiError(500, "Không thể gửi sticker.");
+    if (error) throw new ApiError(500, "Không thể gửi tin nhắn.");
     return apiResponse(data, 201);
   } catch (error) {
     return apiErrorResponse(error);

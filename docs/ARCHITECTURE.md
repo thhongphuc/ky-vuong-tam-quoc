@@ -8,7 +8,7 @@ Tài liệu này mô tả gameplay local, multiplayer Internet đã triển khai
 - Gameplay local không phụ thuộc database, tài khoản hay API key.
 - Engine thuần TypeScript, dùng chung được cho UI, AI, test và backend xác thực.
 - Giao diện không khóa main thread khi AI cấp cao tính nước.
-- Realtime được tách thành adapter. Khi thiếu env, app dùng `BroadcastChannel`; khi có Supabase, app dùng Anonymous Auth, Route Handlers và Postgres Changes.
+- Realtime được tách thành adapter. Khi thiếu env, app dùng `BroadcastChannel`; khi có Supabase, app dùng Anonymous Auth, Route Handlers, private Broadcast và Postgres Changes làm fallback.
 
 ## 2. Stack
 
@@ -21,7 +21,8 @@ Tài liệu này mô tả gameplay local, multiplayer Internet đã triển khai
 | AI | Negamax alpha-beta trong Web Worker | 5 cấp khó, time budget, cache thế cờ |
 | Audio | Web Audio API, Speech Synthesis | Tiếng cạch gỗ, impact và voice Việt |
 | Local room | BroadcastChannel, sessionStorage | Đồng bộ hai tab trên cùng origin |
-| Production room | Supabase Auth, Postgres, Realtime | Identity, trạng thái chuẩn, RLS và Postgres Changes |
+| Production room | Supabase Auth, Postgres, Realtime | Identity, trạng thái chuẩn, private Broadcast, RLS và fallback Postgres Changes |
+| Campaign progress | HttpOnly device cookie, HMAC, Postgres | Hợp nhất các ải đã vượt mà không thu IP/MAC |
 | Host | Vercel | Next.js web và Route Handlers |
 
 ## 3. Cấu trúc thư mục
@@ -31,6 +32,7 @@ Tài liệu này mô tả gameplay local, multiplayer Internet đã triển khai
 ├─ src/
 │  ├─ app/
 │  │  ├─ api/rooms/                 Tạo/vào phòng, nước đi, reset và chat
+│  │  ├─ api/progress/              Hợp nhất tiến độ thiết bị ẩn danh
 │  │  ├─ layout.tsx                 Metadata và root layout
 │  │  ├─ page.tsx                   Chế độ vượt ải
 │  │  ├─ room/[roomId]/page.tsx     Phòng qua link
@@ -213,11 +215,14 @@ flowchart TB
   Auth --> Engine["Engine Cờ Tướng phía server"]
   Engine --> CAS["Compare-and-set theo version"]
   CAS --> DB[("games + members + messages")]
-  DB --> State["Realtime Postgres Changes + RLS"]
+  DB --> State["Private Broadcast + RLS"]
+  DB -.->|"rollout fallback"| Changes["Postgres Changes"]
   State --> A
   State --> B
-  A <-->|"Sticker qua API + Realtime"| Lounge["room_messages"]
-  B <-->|"Sticker qua API + Realtime"| Lounge
+  Changes --> A
+  Changes --> B
+  A <-->|"Chat chữ/sticker qua API + Realtime"| Lounge["room_messages"]
+  B <-->|"Chat chữ/sticker qua API + Realtime"| Lounge
 ```
 
 Client chỉ gửi ý định:
@@ -273,8 +278,13 @@ xiangqi_room_messages
   id uuid primary key
   game_id uuid
   sender_id uuid
-  text sticker allowlist
+  text varchar-like (1..160 characters after normalization)
   created_at timestamptz
+
+xiangqi_campaign_progress
+  device_hash text primary key (HMAC-SHA256)
+  cleared_levels smallint[]
+  updated_at timestamptz
 ```
 
 ### 9.5 Commit một nước đi
@@ -288,7 +298,7 @@ Route Handler thực hiện theo thứ tự:
 5. Update row với điều kiện `version = phiên_bản_đã_đọc`; nếu không còn khớp thì trả `409`.
 6. Tăng version, cập nhật snapshot cùng toàn bộ lịch sử nước đi.
 7. Tính checkmate/winner phía server.
-8. Realtime phát row mới sau khi commit.
+8. Trigger phát snapshot qua private Broadcast sau khi commit.
 
 Ply/version sai trả `409 Conflict`; client cưỡng bức thay snapshot để hoàn tác optimistic UI. Cách này xử double-click, retry, hai tab cùng thao tác và giả mạo board.
 
@@ -313,6 +323,8 @@ Sau mỗi lần subscribe lại:
 
 Realtime chỉ là cơ chế báo thay đổi. Postgres snapshot luôn là nguồn sự thật.
 
+Mỗi mutation tăng `version`. Client áp trực tiếp snapshot trong Broadcast/Postgres payload, bỏ packet cũ hoặc trùng và chỉ gọi lại `/join` khi roster thay đổi/reconnect. Vì vậy một nước đi không còn phát sinh thêm waterfall API ở máy đối thủ. Chat dùng cùng private topic và dedupe theo message UUID.
+
 ## 10. API production hiện có
 
 ```text
@@ -321,6 +333,8 @@ POST /api/rooms/join
 POST /api/rooms/move
 POST /api/rooms/reset
 POST /api/rooms/chat
+GET  /api/progress
+POST /api/progress
 ```
 
 Mọi response game dùng `Cache-Control: private, no-store`.
@@ -349,11 +363,13 @@ Trình tự deploy:
 1. Tạo Supabase project cùng region gần Vercel Function.
 2. Bật anonymous auth và CAPTCHA nếu public.
 3. Chạy `supabase/migrations/202607290001_online_rooms.sql` để tạo bảng, constraint, RLS và Realtime publication.
-4. Chạy tiếp `supabase/migrations/202607290002_room_player_names.sql` để thêm tên người chơi và backfill phòng cũ.
-5. Xác nhận Anonymous Auth dùng role `authenticated` và RLS không có policy ghi từ client.
-6. Khai báo env riêng cho Development, Preview và Production.
-7. Chạy `pnpm test`, `pnpm build` và smoke test live.
-8. Deploy Vercel và kiểm tra link bằng hai tab mới hoặc hai thiết bị khác nhau.
+4. Chạy `supabase/migrations/202607290002_room_player_names.sql` để thêm tên người chơi và backfill phòng cũ.
+5. Chạy `supabase/migrations/202607290003_room_realtime_broadcast.sql` để thêm private Broadcast cho nước đi/chat.
+6. Chạy `supabase/migrations/202607290004_campaign_progress.sql` để lưu tập ải đã vượt theo device hash.
+7. Xác nhận Anonymous Auth dùng role `authenticated` và RLS không có policy ghi từ client.
+8. Khai báo env riêng cho Development, Preview và Production.
+9. Chạy `pnpm test`, `pnpm build` và smoke test live.
+10. Deploy Vercel và kiểm tra link bằng hai tab mới hoặc hai thiết bị khác nhau.
 
 Tài liệu liên quan:
 

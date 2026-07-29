@@ -90,12 +90,27 @@ try {
   assert(joined.data?.players?.black === "Black smoke", "Guest name was not persisted.");
 
   let resolveRealtime;
+  let resolveBroadcastGame;
+  let resolveBroadcastChat;
   const realtimeUpdate = new Promise((resolve) => {
     resolveRealtime = resolve;
   });
+  const broadcastGameUpdate = new Promise((resolve) => {
+    resolveBroadcastGame = resolve;
+  });
+  const broadcastChatMessage = new Promise((resolve) => {
+    resolveBroadcastChat = resolve;
+  });
+  await redClient.realtime.setAuth();
   const subscribed = new Promise((resolve, reject) => {
     realtimeChannel = redClient
-      .channel(`smoke:${createdGameId}:${Date.now()}`)
+      .channel(`xiangqi-room:${createdGameId}`, { config: { private: true } })
+      .on("broadcast", { event: "game-update" }, (message) => {
+        resolveBroadcastGame(message.payload);
+      })
+      .on("broadcast", { event: "chat-message" }, (message) => {
+        resolveBroadcastChat(message.payload);
+      })
       .on(
         "postgres_changes",
         {
@@ -122,7 +137,14 @@ try {
   });
   assert(redMove.status === 200, `Red move returned ${redMove.status}.`);
   assert(redMove.data?.state?.ply === 1, "Red move was not persisted at ply 1.");
-  await withTimeout(realtimeUpdate, "Realtime game update");
+  const [postgresPayload, broadcastPayload] = await withTimeout(
+    Promise.all([realtimeUpdate, broadcastGameUpdate]),
+    "Realtime game update",
+  );
+  assert(postgresPayload?.new?.version === redMove.data?.version, "Postgres Changes returned the wrong version.");
+  assert(broadcastPayload?.game_id === createdGameId, "Broadcast used the wrong room topic/payload.");
+  assert(broadcastPayload?.version === redMove.data?.version, "Broadcast returned the wrong game version.");
+  assert(broadcastPayload?.state?.ply === 1, "Broadcast did not include the authoritative board.");
 
   const blackMove = await roomRequest("/api/rooms/move", black.token, {
     token: roomToken,
@@ -151,8 +173,11 @@ try {
   });
   assert(spectatorMove.status === 403, "Server accepted a spectator move.");
 
-  const chat = await roomRequest("/api/rooms/chat", red.token, { token: roomToken, text: "😂" });
+  const chat = await roomRequest("/api/rooms/chat", black.token, { token: roomToken, text: "😂" });
   assert(chat.status === 201, `Room chat returned ${chat.status}.`);
+  const broadcastChat = await withTimeout(broadcastChatMessage, "Realtime chat message");
+  assert(broadcastChat?.id === chat.data?.id, "Broadcast chat did not match the persisted message.");
+  assert(broadcastChat?.text === "😂", "Broadcast chat returned the wrong sticker.");
 
   const forbiddenReset = await roomRequest("/api/rooms/reset", black.token, { token: roomToken });
   assert(forbiddenReset.status === 403, "Black was allowed to reset the room.");
@@ -173,8 +198,8 @@ try {
     anonymousAuth: "ok",
     seats: [created.data.seat, joined.data.seat, watched.data.seat],
     authoritativeMoves: "ok",
-    realtime: "ok",
-    chat: "ok",
+    realtime: "broadcast + postgres fallback ok",
+    chat: "broadcast ok",
     rls: "ok",
     resetAuthorization: "ok",
   });

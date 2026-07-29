@@ -10,10 +10,14 @@ import {
   getSupabaseAdmin,
   requestBody,
   roomSession,
+  type DatabaseGame,
 } from "@/lib/supabase/server";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+
+const GAME_SELECT = "id,state,version,status,red_user_id,black_user_id,last_action,expires_at";
+const BLACK_SEAT_ACTIVATION_ATTEMPTS = 3;
 
 export async function POST(request: Request): Promise<Response> {
   try {
@@ -56,20 +60,54 @@ export async function POST(request: Request): Promise<Response> {
       }
 
       seat ??= desiredSeat;
-      if (seat === "black") {
-        const { error: updateError } = await admin
+    }
+
+    // Recover an earlier request that inserted the Black membership but was
+    // interrupted before activating the game. A version race (for example,
+    // Red resetting while Black joins) returns zero rows without a PostgREST
+    // error, so refresh the authoritative version and retry the CAS.
+    if (seat === "black" && game.black_user_id !== user.id) {
+      for (let attempt = 0; attempt < BLACK_SEAT_ACTIVATION_ATTEMPTS; attempt += 1) {
+        const { data: activatedGame, error: updateError } = await admin
           .from("xiangqi_games")
           .update({
             black_user_id: user.id,
+            // Keep the room version monotonic for every authoritative room
+            // event, including the waiting → active transition. This lets
+            // Broadcast and Postgres Changes deduplicate packets safely.
+            version: Number(game.version) + 1,
             status: game.status === "finished" ? "finished" : "active",
             last_action: "join",
             updated_at: new Date().toISOString(),
           })
           .eq("id", game.id)
-          .is("black_user_id", null);
+          .eq("version", game.version)
+          .is("black_user_id", null)
+          .select(GAME_SELECT)
+          .maybeSingle();
         if (updateError) throw new ApiError(500, "Không thể kích hoạt phòng.");
+
+        if (activatedGame) {
+          game = activatedGame as DatabaseGame;
+          break;
+        }
+
+        game = await findGameByToken(body.token);
+        if (game.black_user_id === user.id || game.black_user_id !== null) break;
       }
-      game = await findGameByToken(body.token);
+
+      if (game.black_user_id !== user.id) {
+        // Do not leave a unique Black membership behind when activation could
+        // not be committed. A later visitor can then claim the seat normally.
+        const { error: releaseError } = await admin
+          .from("xiangqi_game_members")
+          .delete()
+          .eq("game_id", game.id)
+          .eq("user_id", user.id)
+          .eq("seat", "black");
+        if (releaseError) throw new ApiError(500, "Không thể hoàn tác ghế Đen chưa kích hoạt.");
+        throw new ApiError(409, "Phòng vừa thay đổi khi nhận ghế Đen. Hãy thử vào lại.");
+      }
     }
 
     const { error: nameError } = await admin

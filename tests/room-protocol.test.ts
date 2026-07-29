@@ -4,6 +4,7 @@ import {
   parseExpectedPly,
   parseMove,
   parsePlayerName,
+  parseRoomChatText,
 } from "../src/lib/rooms/protocol";
 
 describe("online room protocol validation", () => {
@@ -38,5 +39,13 @@ describe("online room protocol validation", () => {
     expect(parsePlayerName("   ")).toBeNull();
     expect(parsePlayerName("a".repeat(25))).toBeNull();
     expect(parsePlayerName("Tên\nxuống dòng")).toBeNull();
+  });
+
+  it("normalizes bounded single-line chat messages", () => {
+    expect(parseRoomChatText("  Hay   lắm bro!  ")).toBe("Hay lắm bro!");
+    expect(parseRoomChatText("😂")).toBe("😂");
+    expect(parseRoomChatText("   ")).toBeNull();
+    expect(parseRoomChatText("a".repeat(161))).toBeNull();
+    expect(parseRoomChatText("xuống\ndòng")).toBeNull();
   });
 });

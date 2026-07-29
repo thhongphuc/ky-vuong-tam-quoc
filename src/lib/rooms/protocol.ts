@@ -2,6 +2,7 @@ import type { Move } from "@/lib/xiangqi";
 
 const ROOM_TOKEN_PATTERN = /^[A-Za-z0-9_-]{24,128}$/;
 export const PLAYER_NAME_MAX_LENGTH = 24;
+export const ROOM_CHAT_MAX_LENGTH = 160;
 
 /**
  * Normalize a display name at the API boundary. Names are deliberately kept
@@ -14,6 +15,14 @@ export function parsePlayerName(value: unknown): string | null {
   if (/[\u0000-\u001f\u007f]/u.test(value)) return null;
   const normalized = value.trim().replace(/\s+/g, " ");
   if (!normalized || normalized.length > PLAYER_NAME_MAX_LENGTH) return null;
+  return normalized;
+}
+
+export function parseRoomChatText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  if (/[\u0000-\u001f\u007f]/u.test(value)) return null;
+  const normalized = value.trim().replace(/\s+/g, " ");
+  if (!normalized || normalized.length > ROOM_CHAT_MAX_LENGTH) return null;
   return normalized;
 }
 
